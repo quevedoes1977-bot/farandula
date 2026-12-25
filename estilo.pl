@@ -1,5 +1,6 @@
 #!/usr/bin/perl
-# Recoge titulares y extractos breves de estilo de vida (RSS públicos) y les pone una foto libre por tema. Escribe estilo.json
+# Recoge artículos completos de The Conversation (licencia CC BY-ND: texto sin cambios, con autor, enlace y contador)
+# y titulares con extracto de otros medios (RSS públicos), con una foto libre por tema. Escribe estilo.json y completos.json
 use strict; use warnings; use utf8;
 use Encode qw(decode); use JSON::PP; use Time::Local qw(timegm);
 
@@ -11,6 +12,22 @@ my @FUENTES = (
   ['La Vanguardia', 'Bienestar',      'bienestar', 'https://www.lavanguardia.com/rss/vivo.xml'],
   ['El Nuevo Día',  'Bienestar',      'bienestar', 'https://www.elnuevodia.com/arc/outboundfeeds/rss/category/estilos-de-vida/?outputType=xml'],
 );
+# Canales de The Conversation: tema, foto por defecto, canal
+my @COMPLETOS = (
+  ['Alimentación',     'comida',    'nutricion-55368'],
+  ['Alimentación',     'comida',    'alimentacion-saludable-80496'],
+  ['Alimentación',     'comida',    'cocina-111663'],
+  ['Ejercicio',        'ejercicio', 'ejercicio-fisico-85003'],
+  ['Mente y descanso', 'dormir',    'sueno-55115'],
+  ['Mente y descanso', 'mente',     'estres-56855'],
+  ['Mente y descanso', 'mente',     'psicologia-55149'],
+  ['Familia',          'familia',   'crianza-96033'],
+  ['Familia',          'familia',   'relaciones-de-pareja-71353'],
+  ['Hogar',            'mascotas',  'mascotas-56854'],
+);
+my ($DIAS_C, $POR_CANAL) = (240, 5);
+# Artículos serios que no encajan en una sección ligera
+my $FUERA_C = qr/\btrata\b|v[ií]ctima|anonimato|inteligencia artificial|c[aá]ncer|autismo|epilepsia|provocar la muerte|trastorno|anorexia|bulimia|depresi/i;
 # Tema según palabras del titular; gana la primera coincidencia
 my @TEMAS = (
   ['mascotas',  'Hogar',          qr/\b(?:perr[oa]s?|gat[oa]s?|mascotas?)\b/i],
@@ -27,7 +44,7 @@ my @TEMAS = (
 );
 # Fuera: sucesos, promesas de salud engañosas, contenido adulto y publicidad de productos
 my $EXCLUIR = qr/suicid|asesin|homicid|abus[oa]|violaci|agresi[oó]n|pederast|cad[aá]ver|hor[oó]scopo|loter[ií]a|milagro|cura (?:el|la|definitiva)|adelgaza|perder peso|perder barriga|quema(?:r)? grasa|kilos|sex(?:o|ual)|orgasm|er[oó]tic|vibrador|flechazo|rebaja|oferta|descuento|chollo|amazon|aliexpress|temu|por menos de|\d\s?(?:€|euros)|regalo perfecto|perfect[oa]s? para regalar|black friday/i;
-my ($DIAS, $POR_FUENTE, $TOTAL) = (4, 14, 60);
+my ($DIAS, $POR_FUENTE, $TOTAL) = (4, 8, 30);
 my %MES; @MES{qw(jan feb mar apr may jun jul aug sep oct nov dec)} = 0..11;
 
 sub zona { my $z = shift // ''; return 0 unless $z =~ /^([+-])(\d\d):?(\d\d)$/; return ($1 eq '-' ? -1 : 1) * ($2*3600 + $3*60) }
@@ -59,8 +76,51 @@ sub corta {
   return "$s…";
 }
 
+# Deja solo formato de texto. Fotos y gráficos se quitan: no los cubre la licencia del artículo
+sub cuerpo {
+  my $s = shift;
+  $s =~ s{<figure.*?</figure>}{}gs; $s =~ s{<img[^>]*>}{}g;
+  $s =~ s{<(/?)([a-zA-Z][a-zA-Z0-9]*)([^>]*)>}{
+    my ($c, $e, $r) = ($1, lc $2, $3);
+    if ($e eq 'a') { $c ? '</a>' : $r =~ /href="(https?:[^"<>\s]+)"/ ? qq(<a href="$1">) : '<a>' }
+    elsif ($e =~ /^(?:p|h2|h3|h4|ul|ol|li|em|strong|blockquote|hr|br|sup|sub)$/) { "<$c$e>" }
+    else { '' }
+  }ge;
+  $s =~ s{<p>\s*</p>}{}g; $s =~ s/\n\s*\n+/\n/g; $s =~ s/^\s+|\s+$//g;
+  return $s;
+}
+# Quita un nivel de escape: el canal trae el artículo como HTML escapado
+sub desescapa { my $s = shift; $s =~ s/&lt;/</g; $s =~ s/&gt;/>/g; $s =~ s/&quot;/"/g; $s =~ s/&#39;|&apos;/'/g; $s =~ s/&amp;/&/g; return $s }
+
 my (@todo, %visto); my $ahora = time; my $bien = 0;
 binmode STDERR, ':utf8';
+my (@enteros, %texto);
+for my $f (@COMPLETOS) {
+  my ($tema, $foto, $canal) = @$f;
+  open(my $p, '-|', 'curl', '-sfL', '-m', '25', '-A', 'Mozilla/5.0 (compatible; lector RSS)', "https://theconversation.com/topics/$canal/articles.atom") or next;
+  my $x = do { local $/; <$p> }; close $p;
+  if (!defined $x || $x !~ /<entry>/) { print STDERR "$canal: sin datos\n"; next }
+  $x = decode('UTF-8', $x); my $n = 0;
+  while ($x =~ /<entry>(.*?)<\/entry>/gs) {
+    my $e = $1; last if $n >= $POR_CANAL;
+    my ($t) = $e =~ /<title>(.*?)<\/title>/s; my ($l) = $e =~ /<link rel="alternate"[^>]*href="([^"]+)"/;
+    my ($d) = $e =~ /<published>(.*?)</; my ($c) = $e =~ /<content[^>]*>(.*?)<\/content>/s; my ($r) = $e =~ /<summary>(.*?)<\/summary>/s;
+    my @a = map { limpia($_) } $e =~ /<name>(.*?)<\/name>/gs;
+    ($t, $r) = map { limpia($_) } $t, $r; my $h = fecha($d);
+    next unless $e =~ /<rights>[^<]*Creative Commons/ && $h && @a && $c && ($l // '') =~ m{^https://theconversation\.com/[\w%-]+-(\d+)$};
+    my $id = $1;
+    next if $texto{$id} || $h > $ahora + 3600 || $h < $ahora - $DIAS_C*86400 || "$t $r" =~ $EXCLUIR || $t =~ $FUERA_C;
+    $c = desescapa($c);
+    next if $c =~ /<(?:iframe|script|table|audio|video)/i;      # el texto depende de un gráfico o vídeo
+    next unless $c =~ m{counter\.theconversation\.com/content/$id/count};
+    $c = cuerpo($c); (my $z = $c) =~ s/<[^>]+>/ /g; my $w = () = $z =~ /\S+/g;
+    next if $w < 350 || (() = $z =~ /\b(?:de|que|los|las|una|para)\b/g) < $w/15;     # solo español
+    my ($k) = grep { $t =~ $_->[2] } @TEMAS;
+    $texto{$id} = { h=>$c, a=>\@a }; $visto{lc $t}++; $n++;
+    push @enteros, { t=>$t, u=>$l, m=>'The Conversation', p=>$tema, k=>$k ? $k->[0] : $foto, f=>$h+0, r=>corta($r, 260), c=>$id+0, n=>int($w/200 + .5) };
+  }
+  print STDERR "$canal: $n completos\n";
+}
 for my $f (@FUENTES) {
   my ($medio, $tema, $foto, $url) = @$f;
   open(my $p, '-|', 'curl', '-sfL', '-m', '25', '-A', 'Mozilla/5.0 (compatible; lector RSS)', $url) or next;
@@ -86,9 +146,12 @@ for my $f (@FUENTES) {
   $bien++; print STDERR "$medio: $n\n";
 }
 # Si casi todo falla, se conserva el archivo anterior
-die "Muy pocos titulares; no se cambia nada\n" if $bien < 2 || @todo < 5;
+die "Muy pocos titulares; no se cambia nada\n" if ($bien < 2 || @todo < 5) && @enteros < 10;
 @todo = sort { $b->{f} <=> $a->{f} || $a->{t} cmp $b->{t} } @todo;
 splice @todo, $TOTAL if @todo > $TOTAL;
+# Primero los artículos completos, del más nuevo al más antiguo
+@enteros = sort { $b->{f} <=> $a->{f} || $a->{t} cmp $b->{t} } @enteros;
+@todo = (@enteros, @todo);
 
 # Fotos elegidas a mano por tema (fotos.json). No se repite ninguna: sin foto libre, la página pone una portada de color
 my %F;
@@ -104,3 +167,4 @@ for my $o (@todo) {
 print STDERR 'Con foto: ', scalar(grep { $_->{x} } @todo), ' de ', scalar(@todo), "\n";
 open(my $o, '>', 'estilo.json') or die $!;
 print $o JSON::PP->new->utf8->canonical->encode({ actualizado => $ahora, noticias => \@todo }); close $o;
+if (@enteros) { open(my $q, '>', 'completos.json') or die $!; print $q JSON::PP->new->utf8->canonical->encode(\%texto); close $q }
